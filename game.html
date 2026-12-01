@@ -104,6 +104,7 @@ var items = [];          // falling stars and rocks
 var sparkles = [];       // little burst particles when a star is caught
 var spawnTimer = 0;
 var elapsed = 0;
+var invulnTimer = 0;     // seconds of grace left after losing a life
 
 var keys = { left: false, right: false };
 var pointerX = null;     // target x from mouse / touch
@@ -145,6 +146,7 @@ function startGame() {
   items = [];
   sparkles = [];
   spawnTimer = 0.35;
+  invulnTimer = 0;
   basket.x = W / 2;
   state = STATE_PLAY;
 }
@@ -157,6 +159,7 @@ function endGame() {
 }
 function loseLife() {
   lives -= 1;
+  invulnTimer = 1.2;   // brief grace period so one bad moment can't drain two lives
   blipThud();
   if (lives <= 0) { lives = 0; endGame(); }
 }
@@ -181,6 +184,7 @@ function catchStar(it) {
 function update(dt) {
   elapsed += dt;
   if (state !== STATE_PLAY) return;
+  if (invulnTimer > 0) invulnTimer -= dt;
 
   /* basket movement: keys first, pointer glides otherwise */
   if (keys.left)  basket.x -= basket.speed * dt;
@@ -207,7 +211,8 @@ function update(dt) {
     var nearBasket = Math.abs(it.x - basket.x) < basket.w / 2 + it.r * 0.45;
     var atBasket = it.y + it.r * 0.5 >= basketY && it.y - it.r * 0.5 <= basketY + basket.h;
     if (nearBasket && atBasket) {
-      if (it.rock) loseLife(); else catchStar(it);
+      if (it.rock) { if (invulnTimer <= 0) loseLife(); /* during grace the rock just crumbles */ }
+      else catchStar(it);
       items.splice(j, 1);
       continue;
     }
@@ -299,6 +304,9 @@ function drawRock(x, y, r, rot) {
 }
 
 function drawBasket() {
+  /* blink while invulnerable so the player can see the grace period */
+  var blinking = invulnTimer > 0 && Math.floor(elapsed * 10) % 2 === 0;
+  if (blinking) ctx.globalAlpha = 0.35;
   var basketY = H - GROUND_H - basket.h - 6;
   var x0 = basket.x - basket.w / 2;
 
@@ -330,6 +338,7 @@ function drawBasket() {
   /* rim */
   ctx.fillStyle = "#e0a44e";
   ctx.fillRect(x0 - 3, basketY - 5, basket.w + 6, 8);
+  ctx.globalAlpha = 1;
 }
 
 function drawHUD() {
