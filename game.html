@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Star Catcher</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%;
+    background: #101736;
+    overflow: hidden;
+    font-family: "Trebuchet MS", "Segoe UI", Verdana, sans-serif;
+    -webkit-user-select: none;
+    user-select: none;
+    touch-action: none;
+  }
+  #wrap {
+    position: relative;
+    width: 100%; height: 100%;
+    display: flex; align-items: center; justify-content: center;
+  }
+  canvas {
+    display: block;
+    border-radius: 6px;
+    box-shadow: 0 0 40px rgba(80, 120, 255, .35);
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game"></canvas></div>
+
+<script>
+"use strict";
+
+/* ============================================================
+   STAR CATCHER
+   One basket, falling stars, falling rocks, three lives.
+   Built from a single prompt — see PROMPT.md.
+   ============================================================ */
+
+var W = 480;            // logical play-field width
+var H = 720;            // logical play-field height
+var HUD_H = 56;         // height of the top score bar
+var GROUND_H = 26;      // decorative strip at the bottom
+
+var canvas = document.getElementById("game");
+var ctx = canvas.getContext("2d");
+
+/* ---- responsive sizing: keep the 2:3 portrait field, fit the screen ---- */
+function fitCanvas() {
+  var scale = Math.min(window.innerWidth / W, window.innerHeight / H);
+  canvas.width = Math.floor(W * scale);
+  canvas.height = Math.floor(H * scale);
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+}
+window.addEventListener("resize", fitCanvas);
+fitCanvas();
+
+/* ============================================================
+   SOUND — tiny WebAudio blips, no audio files
+   ============================================================ */
+var audioCtx = null;
+function ensureAudio() {
+  if (!audioCtx) {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) audioCtx = new AC();
+  }
+  if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+}
+function tone(freqFrom, freqTo, dur, type, vol) {
+  if (!audioCtx) return;
+  var t = audioCtx.currentTime;
+  var osc = audioCtx.createOscillator();
+  var gain = audioCtx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freqFrom, t);
+  osc.frequency.exponentialRampToValueAtTime(Math.max(freqTo, 1), t + dur);
+  gain.gain.setValueAtTime(vol, t);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  osc.connect(gain);
+  gain.connect(audioCtx.destination);
+  osc.start(t);
+  osc.stop(t + dur);
+}
+function blipCatch() { tone(880, 1560, 0.14, "sine", 0.22); }   // pleasant rising ding
+function blipThud()  { tone(160, 55, 0.22, "triangle", 0.30); } // low heavy thud
+function blipLevel() { tone(660, 990, 0.12, "square", 0.10); setTimeout(function () { tone(990, 1320, 0.14, "square", 0.10); }, 90); }
+
+/* ============================================================
+   GAME STATE
+   ============================================================ */
+var STATE_START = 0, STATE_PLAY = 1, STATE_OVER = 2;
+var state = STATE_START;
+
+var score = 0;
+var lives = 3;
+var level = 1;
+var best = 0;
+try { best = parseInt(localStorage.getItem("starCatcherBest") || "0", 10) || 0; } catch (e) { best = 0; }
+
+var basket = { x: W / 2, w: 92, h: 26, speed: 460 };
+var items = [];          // falling stars and rocks
+var sparkles = [];       // little burst particles when a star is caught
+var spawnTimer = 0;
+var elapsed = 0;
+
+var keys = { left: false, right: false };
+var pointerX = null;     // target x from mouse / touch
+
+/* background twinkles, generated once */
+var bgStars = [];
+for (var i = 0; i < 70; i++) {
+  bgStars.push({ x: Math.random() * W, y: Math.random() * H, r: Math.random() * 1.6 + 0.4, p: Math.random() * Math.PI * 2 });
+}
+
+/* ============================================================
+   DIFFICULTY — everything ramps with the level
+   ============================================================ */
+function fallSpeed()  { return 150 + level * 26 + Math.random() * 60; }
+function spawnEvery() { return Math.max(0.30, 0.78 - level * 0.05); }
+function rockChance() { return Math.min(0.16 + level * 0.02, 0.38); }
+
+function spawnItem() {
+  var isRock = Math.random() < rockChance();
+  items.push({
+    x: 24 + Math.random() * (W - 48),
+    y: HUD_H - 10,
+    vy: fallSpeed(),
+    rock: isRock,
+    r: isRock ? 15 : 13,
+    spin: Math.random() * Math.PI * 2,
+    spinV: (Math.random() - 0.5) * 2.4
+  });
+}
+
+/* ============================================================
+   FLOW
+   ============================================================ */
+function startGame() {
+  ensureAudio();
+  score = 0;
+  lives = 3;
+  level = 1;
+  items = [];
+  sparkles = [];
+  spawnTimer = 0.35;
+  basket.x = W / 2;
+  state = STATE_PLAY;
+}
+function endGame() {
+  state = STATE_OVER;
+  if (score > best) {
+    best = score;
+    try { localStorage.setItem("starCatcherBest", String(best)); } catch (e) {}
+  }
+}
+function loseLife() {
+  lives -= 1;
+  blipThud();
+  if (lives <= 0) { lives = 0; endGame(); }
+}
+function catchStar(it) {
+  score += 10;
+  blipCatch();
+  for (var k = 0; k < 8; k++) {
+    sparkles.push({
+      x: it.x, y: it.y,
+      vx: (Math.random() - 0.5) * 170,
+      vy: (Math.random() - 0.7) * 170,
+      life: 0.38
+    });
+  }
+  var newLevel = Math.floor(score / 100) + 1;
+  if (newLevel > level) { level = newLevel; blipLevel(); }
+}
+
+/* ============================================================
+   UPDATE
+   ============================================================ */
+function update(dt) {
+  elapsed += dt;
+  if (state !== STATE_PLAY) return;
+
+  /* basket movement: keys first, pointer glides otherwise */
+  if (keys.left)  basket.x -= basket.speed * dt;
+  if (keys.right) basket.x += basket.speed * dt;
+  if (pointerX !== null && !keys.left && !keys.right) {
+    var dx = pointerX - basket.x;
+    basket.x += dx * Math.min(1, dt * 14);
+  }
+  var half = basket.w / 2;
+  if (basket.x < half) basket.x = half;
+  if (basket.x > W - half) basket.x = W - half;
+
+  /* spawning */
+  spawnTimer -= dt;
+  if (spawnTimer <= 0) { spawnItem(); spawnTimer = spawnEvery() * (0.7 + Math.random() * 0.6); }
+
+  /* falling items + collisions (basket top edge sits at basketY) */
+  var basketY = H - GROUND_H - basket.h - 6;
+  for (var j = items.length - 1; j >= 0; j--) {
+    var it = items[j];
+    it.y += it.vy * dt;
+    it.spin += it.spinV * dt;
+
+    var nearBasket = Math.abs(it.x - basket.x) < basket.w / 2 + it.r * 0.45;
+    var atBasket = it.y + it.r * 0.5 >= basketY && it.y - it.r * 0.5 <= basketY + basket.h;
+    if (nearBasket && atBasket) {
+      if (it.rock) loseLife(); else catchStar(it);
+      items.splice(j, 1);
+      continue;
+    }
+    if (it.y - it.r > H - GROUND_H) {
+      /* a missed star just fades into the grass; a missed rock is a relief */
+      items.splice(j, 1);
+    }
+  }
+
+  /* sparkles */
+  for (var s = sparkles.length - 1; s >= 0; s--) {
+    var p = sparkles[s];
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 300 * dt; p.life -= dt;
+    if (p.life <= 0) sparkles.splice(s, 1);
+  }
+}
+
+/* ============================================================
+   DRAWING
+   ============================================================ */
+function drawSky() {
+  var g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#1b2a6b");
+  g.addColorStop(0.55, "#3d5aa8");
+  g.addColorStop(1, "#7fb2e5");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.fillStyle = "#ffffff";
+  for (var i = 0; i < bgStars.length; i++) {
+    var b = bgStars[i];
+    ctx.globalAlpha = 0.35 + 0.3 * Math.sin(elapsed * 2 + b.p);
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  /* crescent moon */
+  ctx.fillStyle = "#ffeeb0";
+  ctx.beginPath(); ctx.arc(W - 58, 108, 24, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#2c3f85";
+  ctx.beginPath(); ctx.arc(W - 46, 100, 20, 0, Math.PI * 2); ctx.fill();
+
+  /* grass strip */
+  ctx.fillStyle = "#3f9e4d";
+  ctx.fillRect(0, H - GROUND_H, W, GROUND_H);
+  ctx.fillStyle = "#57bb67";
+  ctx.fillRect(0, H - GROUND_H, W, 5);
+}
+
+function drawStarShape(x, y, r, rot, fill, stroke) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rot);
+  ctx.beginPath();
+  for (var i = 0; i < 10; i++) {
+    var rad = (i % 2 === 0) ? r : r * 0.48;
+    var a = (Math.PI / 5) * i - Math.PI / 2;
+    var px = Math.cos(a) * rad, py = Math.sin(a) * rad;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.fillStyle = fill;
+  ctx.fill();
+  if (stroke) { ctx.lineWidth = 2; ctx.strokeStyle = stroke; ctx.stroke(); }
+  ctx.restore();
+}
+
+function drawRock(x, y, r, rot) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rot);
+  ctx.beginPath();
+  var pts = 8;
+  for (var i = 0; i < pts; i++) {
+    var a = (Math.PI * 2 / pts) * i;
+    var rad = r * (0.82 + ((i * 37) % 10) / 42);
+    var px = Math.cos(a) * rad, py = Math.sin(a) * rad;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.fillStyle = "#8d8d99";
+  ctx.fill();
+  ctx.lineWidth = 2; ctx.strokeStyle = "#5d5d6b"; ctx.stroke();
+  ctx.fillStyle = "rgba(255,255,255,0.25)";
+  ctx.beginPath(); ctx.arc(-r * 0.3, -r * 0.35, r * 0.28, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawBasket() {
+  var basketY = H - GROUND_H - basket.h - 6;
+  var x0 = basket.x - basket.w / 2;
+
+  /* handles */
+  ctx.strokeStyle = "#8a5a2b";
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.moveTo(x0 + 6, basketY + 4);
+  ctx.quadraticCurveTo(basket.x, basketY - 26, x0 + basket.w - 6, basketY + 4);
+  ctx.stroke();
+
+  /* woven body: a trapezoid with stripes */
+  ctx.beginPath();
+  ctx.moveTo(x0, basketY);
+  ctx.lineTo(x0 + basket.w, basketY);
+  ctx.lineTo(x0 + basket.w - 12, basketY + basket.h);
+  ctx.lineTo(x0 + 12, basketY + basket.h);
+  ctx.closePath();
+  ctx.fillStyle = "#c98a3d";
+  ctx.fill();
+  ctx.lineWidth = 2.5; ctx.strokeStyle = "#8a5a2b"; ctx.stroke();
+
+  ctx.save();
+  ctx.clip();
+  ctx.fillStyle = "rgba(138,90,43,0.55)";
+  for (var sx = x0 + 10; sx < x0 + basket.w; sx += 16) ctx.fillRect(sx, basketY, 4, basket.h);
+  ctx.restore();
+
+  /* rim */
+  ctx.fillStyle = "#e0a44e";
+  ctx.fillRect(x0 - 3, basketY - 5, basket.w + 6, 8);
+}
+
+function drawHUD() {
+  ctx.fillStyle = "rgba(10, 16, 48, 0.72)";
+  ctx.fillRect(0, 0, W, HUD_H);
+  ctx.fillStyle = "#ffd94d";
+  ctx.font = "bold 25px 'Trebuchet MS', Verdana, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText("Score: " + score, 14, HUD_H / 2 + 1);
+
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#bcd6ff";
+  ctx.font = "bold 19px 'Trebuchet MS', Verdana, sans-serif";
+  ctx.fillText("Level " + level, W / 2, HUD_H / 2 + 1);
+
+  /* lives as hearts */
+  ctx.textAlign = "right";
+  ctx.font = "23px sans-serif";
+  var hearts = "";
+  for (var i = 0; i < 3; i++) hearts += (i < lives) ? "❤️" : "🖤";
+  ctx.fillText(hearts, W - 12, HUD_H / 2 + 2);
+}
+
+function drawItems() {
+  for (var i = 0; i < items.length; i++) {
+    var it = items[i];
+    if (it.rock) drawRock(it.x, it.y, it.r, it.spin);
+    else drawStarShape(it.x, it.y, it.r, it.spin * 0.4, "#ffd94d", "#e8a812");
+  }
+  ctx.fillStyle = "#fff3a0";
+  for (var s = 0; s < sparkles.length; s++) {
+    var p = sparkles[s];
+    ctx.globalAlpha = Math.max(0, p.life / 0.38);
+    ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function panelBox(w, h) {
+  var x = (W - w) / 2, y = (H - h) / 2;
+  ctx.fillStyle = "rgba(13, 20, 54, 0.88)";
+  ctx.strokeStyle = "#ffd94d";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(x, y, w, h, 18); else ctx.rect(x, y, w, h);
+  ctx.fill(); ctx.stroke();
+  return { x: x, y: y };
+}
+
+function drawStart() {
+  var box = panelBox(400, 430);
+  var cx = W / 2;
+  ctx.textAlign = "center";
+  drawStarShape(cx, box.y + 58, 30, 0.15, "#ffd94d", "#e8a812");
+  ctx.fillStyle = "#ffd94d";
+  ctx.font = "bold 42px 'Trebuchet MS', Verdana, sans-serif";
+  ctx.fillText("STAR CATCHER", cx, box.y + 118);
+
+  ctx.fillStyle = "#eaf2ff";
+  ctx.font = "20px 'Trebuchet MS', Verdana, sans-serif";
+  ctx.fillText("Catch the falling stars in your basket.", cx, box.y + 168);
+  ctx.fillText("⭐  Star  =  +10 points", cx, box.y + 208);
+  ctx.fillText("🪨  Rock  =  −1 life  (you have 3)", cx, box.y + 242);
+  ctx.fillText("Every 100 points the game speeds up!", cx, box.y + 276);
+
+  ctx.font = "17px 'Trebuchet MS', Verdana, sans-serif";
+  ctx.fillStyle = "#bcd6ff";
+  ctx.fillText("Move:  ← → keys, mouse, or touch", cx, box.y + 316);
+
+  drawButton(cx, box.y + 356, 210, 52, "▶  START");
+  if (best > 0) {
+    ctx.fillStyle = "#ffd94d";
+    ctx.font = "bold 18px 'Trebuchet MS', Verdana, sans-serif";
+    ctx.fillText("Best score: " + best, cx, box.y + 356 + 52 + 8);
+  }
+}
+
+function drawOver() {
+  var box = panelBox(400, 340);
+  var cx = W / 2;
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ff8f8f";
+  ctx.font = "bold 40px 'Trebuchet MS', Verdana, sans-serif";
+  ctx.fillText("GAME OVER", cx, box.y + 66);
+
+  ctx.fillStyle = "#eaf2ff";
+  ctx.font = "22px 'Trebuchet MS', Verdana, sans-serif";
+  ctx.fillText("Final score", cx, box.y + 122);
+  ctx.fillStyle = "#ffd94d";
+  ctx.font = "bold 54px 'Trebuchet MS', Verdana, sans-serif";
+  ctx.fillText(String(score), cx, box.y + 172);
+
+  ctx.fillStyle = "#bcd6ff";
+  ctx.font = "19px 'Trebuchet MS', Verdana, sans-serif";
+  ctx.fillText("Best: " + best + "   •   Level reached: " + level, cx, box.y + 216);
+
+  drawButton(cx, box.y + 258, 230, 52, "↻  PLAY AGAIN");
+}
+
+/* the one big friendly button used by both panels */
+var buttonRect = null;
+function drawButton(cx, cy, w, h, label) {
+  var x = cx - w / 2, y = cy - h / 2;
+  buttonRect = { x: x, y: y, w: w, h: h };
+  ctx.fillStyle = "#3fbf5a";
+  ctx.strokeStyle = "#2a8c40";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(x, y, w, h, 14); else ctx.rect(x, y, w, h);
+  ctx.fill(); ctx.stroke();
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold 23px 'Trebuchet MS', Verdana, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(label, cx, cy + 1);
+}
+
+function render() {
+  drawSky();
+  if (state === STATE_PLAY) {
+    drawItems();
+    drawBasket();
+  }
+  drawHUD();
+  if (state === STATE_START) drawStart();
+  if (state === STATE_OVER) drawOver();
+}
+
+/* ============================================================
+   MAIN LOOP
+   ============================================================ */
+var lastTime = 0;
+function frame(ts) {
+  var dt = Math.min(0.033, (ts - lastTime) / 1000 || 0);
+  lastTime = ts;
+  update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+/* ============================================================
+   INPUT
+   ============================================================ */
+function toGameX(clientX) {
+  var rect = canvas.getBoundingClientRect();
+  return (clientX - rect.left) / rect.width * W;
+}
+function pressAt(clientX, clientY) {
+  ensureAudio();
+  var rect = canvas.getBoundingClientRect();
+  var gx = (clientX - rect.left) / rect.width * W;
+  var gy = (clientY - rect.top) / rect.height * H;
+  if (state !== STATE_PLAY && buttonRect) {
+    if (gx >= buttonRect.x && gx <= buttonRect.x + buttonRect.w &&
+        gy >= buttonRect.y && gy <= buttonRect.y + buttonRect.h) {
+      startGame();
+      return;
+    }
+  }
+  if (state === STATE_PLAY) pointerX = gx;
+}
+
+canvas.addEventListener("mousedown", function (e) { pressAt(e.clientX, e.clientY); });
+canvas.addEventListener("mousemove", function (e) { if (state === STATE_PLAY) pointerX = toGameX(e.clientX); });
+canvas.addEventListener("touchstart", function (e) { e.preventDefault(); pressAt(e.touches[0].clientX, e.touches[0].clientY); }, { passive: false });
+canvas.addEventListener("touchmove", function (e) { e.preventDefault(); if (state === STATE_PLAY) pointerX = toGameX(e.touches[0].clientX); }, { passive: false });
+
+window.addEventListener("keydown", function (e) {
+  if (e.key === "ArrowLeft")  { keys.left = true; e.preventDefault(); }
+  if (e.key === "ArrowRight") { keys.right = true; e.preventDefault(); }
+  if ((e.key === " " || e.key === "Enter") && state !== STATE_PLAY) { startGame(); e.preventDefault(); }
+});
+window.addEventListener("keyup", function (e) {
+  if (e.key === "ArrowLeft")  keys.left = false;
+  if (e.key === "ArrowRight") keys.right = false;
+});
+</script>
+</body>
+</html>
